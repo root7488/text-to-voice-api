@@ -507,7 +507,7 @@ def gemini_tts():
     except urllib.error.HTTPError as exc:
         # Avoid logging API keys, text, or provider response bodies.
         app.logger.warning('Gemini API returned HTTP %s', exc.code)
-        return jsonify({'success': False, 'error': 'Gemini API HTTP ' + str(exc.code) + '. Check model, quota and billing.'}), 502
+        return jsonify({'success': False, 'error': 'Gemini API HTTP ' + str(exc.code) + '. Check model, quota and billing.'}), (429 if exc.code == 429 else 502)
     except Exception:
         app.logger.exception('Gemini voice request failed')
         return jsonify({'success': False, 'error': 'Gemini voice generation failed'}), 502
@@ -569,6 +569,31 @@ def gemini_merge():
     except Exception:
         app.logger.exception('Gemini audio merge failed')
         return jsonify({'success': False, 'error': 'Audio merge failed'}), 502
+
+
+@app.route('/edge-narration', methods=['POST'])
+def edge_narration():
+    import hmac, tempfile
+    from flask import Response
+    secret = os.environ.get('GEMINI_PROXY_SECRET', '')
+    if not secret or not hmac.compare_digest(request.headers.get('X-TTV-Secret', ''), secret):
+        return jsonify(error='Unauthorized'), 401
+    data = request.get_json(silent=True) or {}
+    text = data.get('text', '')
+    voice = data.get('voice', '')
+    voices = ('en-US-GuyNeural','en-US-JennyNeural','hi-IN-MadhurNeural','hi-IN-SwaraNeural')
+    if not isinstance(text,str) or not 1 <= len(text.strip()) <= 1500 or voice not in voices:
+        return jsonify(error='Invalid narration input'), 400
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder,'voice.mp3')
+            asyncio.run(edge_tts.Communicate(text,voice).save(path))
+            with open(path,'rb') as f: audio=f.read()
+        if len(audio)<100: raise ValueError('Empty audio')
+        return Response(audio,mimetype='audio/mpeg',headers={'Cache-Control':'no-store'})
+    except Exception as exc:
+        app.logger.warning('Edge narration failed: %s', type(exc).__name__)
+        return jsonify(error='Edge narration temporarily unavailable'),502
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)
