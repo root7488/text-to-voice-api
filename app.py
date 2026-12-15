@@ -1,160 +1,96 @@
-                role = ROLE_ALIASES.get(part.get('speaker'), part.get('speaker'))
-                if role not in STORY_ROLES:
-                    continue
-                setting = role_settings.get(role, {})
-                if not isinstance(setting, dict):
-                    return jsonify({'success': False, 'error': 'Invalid character setting'}), 400
-                try:
-                    rate = int(setting.get('speed', 0))
-                    tone = int(setting.get('pitch', 0))
-                except (ValueError, TypeError):
-                    return jsonify({'success': False, 'error': 'Pitch and speed must be numbers'}), 400
-                if not (-30 <= rate <= 30 and -20 <= tone <= 20):
-                    return jsonify({'success': False, 'error': 'Pitch or speed out of range'}), 400
-                part['speed_offset'] = rate
-                part['pitch_offset'] = tone
-        output = asyncio.run(synthesize_parts(parts, uuid.uuid4().hex))
-        return send_file(output, mimetype='audio/mpeg', as_attachment=False, download_name='story-voice.mp3')
-    except Exception:
-        app.logger.exception('Story voice generation failed')
-        return jsonify({'success': False, 'error': 'Story voice generation failed'}), 500
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+import edge_tts
+import asyncio
+import os
+import re
+import uuid
+import logging
+from edge_tts.exceptions import NoAudioReceived
+from pydub import AudioSegment
+import imageio_ffmpeg
+
+app = Flask(__name__)
+CORS(app)
+app.logger.setLevel(logging.INFO)
+MAX_CHARACTERS = 10000
+AUDIO_FOLDER = 'audio'
+os.makedirs(AUDIO_FOLDER, exist_ok=True)
+AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
+
+VOICES = {'female': 'hi-IN-SwaraNeural', 'male': 'hi-IN-MadhurNeural'}
+SPEEDS = {'slow': -20, 'normal': 0, 'fast': 20}
+PITCHES = {'low': -10, 'normal': 0, 'high': 10}
+# Style variants share the same two Hindi voice identities.
+VOICE_STYLES = {
+    'male1': ('male', 0, 0), 'male2': ('male', -8, -22), 'male3': ('male', 10, 12),
+    'female1': ('female', 0, 0), 'female2': ('female', -9, -8), 'female3': ('female', 9, 16),
+}
+ROLE_STYLES = {'पापा':'male2','पिता':'male2','दादा':'male2','नाना':'male2', 'बेटा':'male3','लड़का':'male3','भाई':'male3', 'मम्मी':'female1','माँ':'female1','मां':'female1','माता':'female1','दादी':'female2','नानी':'female2','बेटी':'female3','लड़की':'female3','बहन':'female3'}
+
+# Manual story controls: offsets in percentage points (rate) and Hz (pitch).
+# Accepted role labels match the explicit role detector in story_chunks().
+STORY_ROLES = ['पापा', 'मम्मी', 'बेटा', 'बेटी', 'दादा', 'दादी']
+ROLE_ALIASES = {'पिता':'पापा','डैडी':'पापा','डैड':'पापा','बाप':'पापा',
+                'माँ':'मम्मी','मां':'मम्मी','माता':'मम्मी',
+                'लड़का':'बेटा','भाई':'बेटा','लड़की':'बेटी','बहन':'बेटी',
+                'नाना':'दादा','नानी':'दादी'}
+
+EMOTIONS = {
+    'normal': {'rate': 0, 'pitch': 0, 'volume': 0},
+    'happy': {'rate': 12, 'pitch': 8, 'volume': 5},
+    'sad': {'rate': -15, 'pitch': -8, 'volume': -5},
+    'angry': {'rate': 15, 'pitch': 5, 'volume': 10},
+    'fear': {'rate': 8, 'pitch': 12, 'volume': -3},
+    'excited': {'rate': 20, 'pitch': 10, 'volume': 8},
+    'loving': {'rate': -8, 'pitch': 5, 'volume': -2},
+}
+EMOTION_WORDS = {
+    'happy': ['खुश', 'खुशी', 'मुस्कुर', 'हँस', 'हंस', 'प्यार', 'प्रेम', 'सुंदर', 'खूबसूरत', 'आनंद', 'बधाई', 'सफल', 'जीत', 'happy', 'love', 'smile', 'beautiful', 'wonderful', 'joy'],
+    'sad': ['दुख', 'दुःख', 'दुखी', 'उदास', 'रोना', 'रोया', 'रोई', 'आँसू', 'आंसू', 'अकेला', 'अकेली', 'मौत', 'मर गया', 'खो दिया', 'बिछड़', 'sad', 'cry', 'alone', 'death', 'pain', 'sorry'],
+    'angry': ['गुस्सा', 'क्रोध', 'नफरत', 'चुप रहो', 'बंद करो', 'हिम्मत कैसे', 'ऐसा क्यों', 'गलत किया', 'angry', 'hate', 'stop', 'shut up'],
+    'fear': ['डर', 'डरा', 'डरी', 'भय', 'खतरा', 'बचाओ', 'भूत', 'अचानक', 'चीख', 'कांप', 'fear', 'scared', 'danger', 'help', 'ghost'],
+    'excited': ['वाह', 'कमाल', 'शानदार', 'बहुत बढ़िया', 'जल्दी', 'यकीन नहीं', 'जीत गए', 'मजा आ गया', 'wow', 'amazing', 'awesome', 'excited', 'fantastic'],
+    'loving': ['प्यार से', 'स्नेह से', 'दुलार', 'ममता', 'lovingly', 'gently'],
+}
+
+# Explicit family roles are more reliable than guessing gender from arbitrary names.
+ROLE_GENDERS = {
+    'पापा': 'male', 'पिता': 'male', 'बाप': 'male', 'डैडी': 'male', 'डैड': 'male',
+    'बेटा': 'male', 'लड़का': 'male', 'भाई': 'male', 'दादा': 'male', 'नाना': 'male',
+    'चाचा': 'male', 'मामा': 'male', 'अंकल': 'male', 'पति': 'male',
+    'मम्मी': 'female', 'माँ': 'female', 'मां': 'female', 'माता': 'female',
+    'बेटी': 'female', 'लड़की': 'female', 'बहन': 'female', 'दादी': 'female',
+    'नानी': 'female', 'चाची': 'female', 'मामी': 'female', 'आंटी': 'female', 'पत्नी': 'female',
+}
+ROLE_PATTERN = re.compile('|'.join(re.escape(x) for x in sorted(ROLE_GENDERS, key=len, reverse=True)))
+SPEECH_PATTERN = re.compile(r'(?:ने\s+)?(?:गुस्से\s+में\s+|डरते\s+हुए\s+|खुशी\s+से\s+|प्यार\s+से\s+|धीरे\s+से\s+|रोते\s+हुए\s+)?(?:कहा|बोला|बोली|पूछा|चिल्लाया|चिल्लाई|जवाब\s+दिया|समझाया|बताया|कहने\s+लगा|कहने\s+लगी)')
+QUOTES = re.compile(r'["“‘](.*?)["”’]', re.DOTALL)
 
 
-
-@app.route('/test-edge', methods=['GET'])
-def test_edge():
-    """Fixed, non-user-controlled synthesis diagnostic."""
-    import tempfile
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as temp:
-            path = temp.name
-
-        async def generate():
-            await edge_tts.Communicate(
-                text='नमस्कार दोस्तों, यह एक टेस्ट आवाज है।',
-                voice='hi-IN-MadhurNeural', rate='+0%', pitch='+0Hz'
-            ).save(path)
-
-        asyncio.run(generate())
-        return jsonify({'status': 'success', 'bytes': os.path.getsize(path)})
-    except Exception as exc:
-        app.logger.exception('Edge-TTS diagnostic failed')
-        return jsonify({'status': 'error', 'error_type': type(exc).__name__}), 500
-    finally:
-        if path and os.path.exists(path):
-            os.remove(path)
+def clamp(value, minimum, maximum):
+    return max(minimum, min(value, maximum))
 
 
+def detect_emotion(sentence):
+    text = sentence.lower()
+    scores = {key: 0 for key in EMOTION_WORDS}
+    for emotion, words in EMOTION_WORDS.items():
+        for word in words:
+            if word in text:
+                scores[emotion] += 1
+    if sentence.count('!'):
+        scores['excited'] += 1
+    if sentence.count('!') >= 2:
+        scores['excited'] += 1
+    highest = max(scores, key=scores.get)
+    return highest if scores[highest] else 'normal'
 
-# Gemini voice: isolated from legacy /tts and /story-tts routes.
-# Configure GEMINI_API_KEY, GEMINI_TTS_MODEL and GEMINI_PROXY_SECRET in Render.
-@app.route('/gemini-tts', methods=['POST'])
-def gemini_tts():
-    import base64
-    import subprocess
-    import tempfile
-    import urllib.request
-    import urllib.error
-    import wave
-    from flask import Response
 
-    secret = os.environ.get('GEMINI_PROXY_SECRET', '')
-    if not secret or not __import__('hmac').compare_digest(
-        request.headers.get('X-TTV-Secret', ''), secret
-    ):
-        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
-
-    api_key = os.environ.get('GEMINI_API_KEY', '')
-    model = os.environ.get('GEMINI_TTS_MODEL', '')
-    if not api_key or not model:
-        return jsonify({'success': False, 'error': 'Gemini API not configured'}), 503
-
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({'success': False, 'error': 'Invalid JSON'}), 400
-    spoken = clean_tts_text(str(data.get('text', '')))
-    if not spoken or not has_spoken_content(spoken) or len(spoken) > 1500:
-        return jsonify({'success': False, 'error': 'Enter 1–1500 characters'}), 400
-
-    voice = str(data.get('voice', 'Charon'))
-    if voice not in ('Charon', 'Kore', 'Puck', 'Aoede'):
-        return jsonify({'success': False, 'error': 'Invalid voice'}), 400
-    mood = str(data.get('style', 'documentary'))
-    directions = {
-        'documentary': 'Speak naturally with cinematic documentary narration, thoughtful pauses, expressive but believable delivery.',
-        'story': 'Tell this story naturally with warm emotional variation and human-like pacing.',
-        'happy': 'Speak with gentle happiness and a genuine smile in the voice.',
-        'sad': 'Speak with restrained sadness and empathetic pauses.',
-        'suspense': 'Speak with subtle suspense and dramatic, natural pauses.',
-        'neutral': 'Speak clearly and conversationally.',
-        'informative': 'Explain with engaging, precise scientific narration.',
-        'inspirational': 'Narrate with warm, uplifting conviction.',
-        'calm': 'Speak calmly with gentle measured pacing.',
-        'professional': 'Read with clear professional broadcast delivery.'
-    }
-    if mood not in directions:
-        return jsonify({'success': False, 'error': 'Invalid style'}), 400
-
-    language = data.get('language', 'auto')
-    languages = {'auto':'Use the language of the script.', 'en-US':'Use natural American English pronunciation for English text.', 'hi-IN':'Use natural Indian Hindi pronunciation for Hindi text.'}
-    if not isinstance(language,str) or language not in languages:
-        return jsonify({'error':'Invalid language'}),400
-    payload = {
-        'contents': [{'parts': [{'text': directions[mood] + ' ' + languages[language] + ' Do not translate or add words.' + '\n\nText to speak verbatim:\n' + spoken}]}],
-        'generationConfig': {
-            'responseModalities': ['AUDIO'],
-            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}}
-        }
-    }
-    url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
-    req = urllib.request.Request(url, data=__import__('json').dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json', 'x-goog-api-key': api_key}, method='POST')
-    try:
-        with urllib.request.urlopen(req, timeout=110) as res:
-            answer = __import__('json').load(res)
-        candidate = (answer.get('candidates') or [{}])[0]
-        if candidate.get('finishReason') not in (None, 'STOP'):
-            app.logger.warning('Gemini incomplete output: %s', candidate.get('finishReason'))
-            return jsonify({'error':'Gemini output incomplete'}),502
-        parts = candidate.get('content', {}).get('parts', [])
-        audio = next((p['inlineData'] for p in parts if 'inlineData' in p), None)
-        if not audio:
-            app.logger.warning('Gemini returned no audio')
-            return jsonify({'success': False, 'error': 'No audio returned by Gemini'}), 502
-        mime = audio.get('mimeType', '')
-        if not mime.startswith('audio/'):
-            return jsonify({'success': False, 'error': 'Unexpected Gemini audio format'}), 502
-        pcm = base64.b64decode(audio['data'], validate=True)
-        # Gemini speech commonly returns 24 kHz 16-bit mono PCM.
-        match = re.search(r'rate=(\d+)', mime)
-        rate = int(match.group(1)) if match else 24000
-        if not (8000 <= rate <= 96000) or len(pcm) % 2:
-            return jsonify({'success': False, 'error': 'Invalid PCM audio'}), 502
-        with tempfile.TemporaryDirectory() as tempdir:
-            wav_path = os.path.join(tempdir, 'speech.wav')
-            mp3_path = os.path.join(tempdir, 'speech.mp3')
-            with wave.open(wav_path, 'wb') as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(2)
-                wav.setframerate(rate)
-                wav.writeframes(pcm)
-            subprocess.run([AudioSegment.converter, '-nostdin', '-loglevel', 'error', '-y',
-                '-i', wav_path, '-codec:a', 'libmp3lame', '-b:a', '128k', mp3_path],
-                check=True, timeout=60)
-            mp3 = open(mp3_path, 'rb').read()
-        return Response(mp3, mimetype='audio/mpeg', headers={
-            'Content-Disposition': 'attachment; filename="gemini-voice.mp3"',
-            'Cache-Control': 'no-store'})
-    except TimeoutError:
-        app.logger.warning('Gemini request timed out')
-        return jsonify({'error':'Gemini request timed out'}),502
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        app.logger.warning('Gemini audio conversion failed')
-        return jsonify({'error':'Gemini audio conversion failed'}),502
-    except urllib.error.HTTPError as exc:
-        # Avoid logging API keys, text, or provider response bodies.
-        app.logger.warning('Gemini API returned HTTP %s', exc.code)
-        return jsonify({'success': False, 'error': 'Gemini API HTTP ' + str(exc.code) + '. Check model, quota and billing.'}), 502
-    except Exception:
-        app.logger.exception('Gemini voice request failed')
+def clean_tts_text(text):
+    """Remove visual formatting without removing spoken Hindi/English content."""
+    text = re.sub(r'(?m)^\s{0,3}#{1,6}\s*', '', text)
+    text = re.sub(r'\*{1,3}([^*\n]+)\*{1,3}', r'\1', text)
+    text = re.sub(r'(?m)^\s*[-*]\s+', '', text)
+    text = re.sub(r'\.{2,}|…+', '। ', text)
+    # Keep letters, combining marks, numbers, quotes and spoken punctuation;
