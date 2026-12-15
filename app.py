@@ -587,7 +587,25 @@ def edge_narration():
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder,'voice.mp3')
-            asyncio.run(edge_tts.Communicate(text,voice).save(path))
+            def control(name, default, low, high):
+                value = int(data.get(name, default))
+                if not low <= value <= high:
+                    raise ValueError('Invalid control')
+                return value
+            rate = control('rate', -5, -25, 25)
+            pitch = control('pitch', -3, -15, 15)
+            volume = control('volume', 0, 0, 30)
+            asyncio.run(edge_tts.Communicate(text, voice, rate=f'{rate:+d}%', pitch=f'{pitch:+d}Hz', volume=f'{volume:+d}%').save(path))
+            import subprocess
+            filters = ['highpass=f=75', 'equalizer=f=3000:t=q:w=1:g=2']
+            if data.get('compression', True):
+                filters.append('acompressor=threshold=0.1:ratio=2.5:attack=15:release=150:makeup=1.5')
+            if data.get('normalize', True):
+                filters.append('loudnorm=I=-16:TP=-1.5:LRA=7')
+            filters.append('alimiter=limit=0.84:level=false')
+            output = os.path.join(folder, 'processed.mp3')
+            subprocess.run([AudioSegment.converter, '-nostdin', '-y', '-i', path, '-af', ','.join(filters), '-ar', '44100', '-ac', '1', '-b:a', '128k', output], check=True, capture_output=True, timeout=60)
+            path = output
             with open(path,'rb') as f: audio=f.read()
         if len(audio)<100: raise ValueError('Empty audio')
         return Response(audio,mimetype='audio/mpeg',headers={'Cache-Control':'no-store'})
